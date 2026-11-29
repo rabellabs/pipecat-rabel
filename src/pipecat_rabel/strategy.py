@@ -18,6 +18,7 @@ reply, the turn ends as Pipecat's own eager strategy ends it, and one line is lo
 
 import asyncio
 import json
+import math
 import os
 import re
 import time
@@ -265,6 +266,16 @@ class RabelBellUserTurnStopStrategy(EagerUserTurnStopStrategy):
             )
         if not isinstance(report, bool):
             raise ValueError(f"report must be True or False (got {report!r})")
+        if min_chance is not None:
+            if isinstance(min_chance, bool) or not isinstance(min_chance, (int, float)):
+                raise ValueError(f"min_chance must be a number (got {min_chance!r})")
+            try:
+                finite = math.isfinite(float(min_chance))
+            except OverflowError:
+                finite = False
+            if not finite:
+                # NaN passed the range check below and came back NaN; the API then sent guesses under its floor
+                raise ValueError(f"min_chance must be a finite number (got {min_chance!r})")
         lo, hi = MIN_CHANCE_RANGE
         if min_chance is not None and not lo <= min_chance <= hi:
             logger.warning(f"{self}: min_chance {min_chance} is outside {lo} to {hi}; clamped")
@@ -290,6 +301,7 @@ class RabelBellUserTurnStopStrategy(EagerUserTurnStopStrategy):
 
         # The turn as Bell's API counts it: from its first words to its final words.
         self._in_turn = False
+        self._turn_outlived_pipecat = False  # (P4) Bell's turn was still open when Pipecat's ended
         self._turn_conv: _Conversation | None = None  # the conversation this turn's words go to, if any
         self._heard = ""
         self._heard_at: dict[str, float] = {}  # words sent as heard -> when
@@ -408,11 +420,12 @@ class RabelBellUserTurnStopStrategy(EagerUserTurnStopStrategy):
         elif isinstance(frame, (VADUserStartedSpeakingFrame, UserStartedSpeakingFrame, ProposedUserStartedSpeakingFrame)):
             # Speech voids the turn's answer, and with it the confirmation of the guess that gave it.
             self._bell_confirmed = None
-            if isinstance(frame, VADUserStartedSpeakingFrame) and self._bell is not None:
+            if self._bell is not None:
                 # The caller went on after the VAD heard them stop. Pipecat resumes the turn and voids the early reply
                 # under way (the user aggregator interrupts it or withdraws it downstream, and tells no strategy), so
                 # Bell's no longer runs: the speech-to-text's early end of turn on its words is not held back, and words
-                # that reach the guess start Bell's again.
+                # that reach the guess start Bell's again. Pipecat's turn controller resumes the turn the same way on
+                # each of the three frames (`_handle_speech_started`, 1.16.0 and 1.17.0), so each one takes Bell's.
                 await self._take_bell()
                 self._live_text = None
         elif isinstance(frame, TranscriptionFrame) and frame.text:
@@ -441,6 +454,18 @@ class RabelBellUserTurnStopStrategy(EagerUserTurnStopStrategy):
 
     async def handle_user_turn_started(self):
         """Ready the strategy for the turn now starting."""
+        if self._in_turn and self._turn_outlived_pipecat:
+            # (P4) Bell's last turn outlived Pipecat's: Pipecat ended it with no final transcript (its stop timeout, an
+            # interruption, a transcript with no text). Its words would run on into this turn, which would be learned
+            # and reported as one with it. It ends here on the last words heard; with none heard, nothing was sent.
+            try:
+                if self._heard:
+                    await self._end_bell_turn(self._heard, time.monotonic())
+                else:
+                    self._in_turn, self._turn_conv, self._guesses = False, None, []
+            except Exception as e:  # noqa: BLE001 - Bell must never stop the turn
+                self._in_turn, self._turn_conv, self._guesses = False, None, []
+                self._failure("internal", f"Bell's strategy hit an error ({e!r}); the turn goes on")
         await super().handle_user_turn_started()
         unresolved = await self._take_bell()
         self._bell_confirmed = None
@@ -451,6 +476,9 @@ class RabelBellUserTurnStopStrategy(EagerUserTurnStopStrategy):
 
     async def handle_user_turn_stopped(self):
         """Clear the turn's state; withdraw Bell's early reply if the turn ended without resolving it."""
+        # (P4) Bell's turn is still open at Pipecat's stop: its final may yet come (a speech-to-text whose final follows
+        # the stop), so it is ended only if the next turn starts first
+        self._turn_outlived_pipecat = self._in_turn
         unresolved = await self._take_bell()
         self._bell_confirmed = None
         self._bell_parts = []
@@ -629,15 +657,19 @@ class RabelBellUserTurnStopStrategy(EagerUserTurnStopStrategy):
             # A turn of finals only (a speech-to-text that sends no interims, or a second final with no words between):
             # it goes to Bell too. The API takes an end_of_turn with no heard before it and learns from the final words.
             self._begin_turn()
+        await self._end_bell_turn(frame.text, final_at)
+
+    async def _end_bell_turn(self, text: str, final_at: float):
+        """Bell's turn ended on these words: the report counted, the end_of_turn sent, the turn's state cleared."""
         conv, guess = self._turn_conv, self._pushed_guess
-        report, head_start_ms = self._report_of(frame.text, final_at)
+        report, head_start_ms = self._report_of(text, final_at)
         # The new Bell can send more than one guess a turn. The report is on the guess started last. Each guess started
         # before it was withdrawn when a newer one started, and counts as dropped before it.
         dropped_before = max(len(self._started) - 1, 0) if self._in_turn and report != "none" else 0
         self._count(report, head_start_ms, dropped_before)
         self._drop_unused()
         if conv is not None:
-            message: dict[str, Any] = {"type": "end_of_turn", "text": frame.text}
+            message: dict[str, Any] = {"type": "end_of_turn", "text": text}
             if self._report:
                 message["guess"] = report
                 if report == "kept" and head_start_ms is not None:
@@ -645,12 +677,15 @@ class RabelBellUserTurnStopStrategy(EagerUserTurnStopStrategy):
                 if dropped_before > 0 and conv.v == 3:
                     message["dropped_before"] = dropped_before
             self._send(conv, message)
-            right = self._same(guess, frame.text)
+            right = self._same(guess, text)
             self.stats.guesses_right += int(right)
-            await self._call_event_handler("on_turn_end", frame.text, guess, right)
+            await self._call_event_handler("on_turn_end", text, guess, right)
         self._in_turn = False
         self._turn_conv = None
-        self._live_text = None  # the turn's end settles the early reply, through the check
+        # The early reply under way (`_live_text`) is left as it is: a final that does not end Pipecat's turn (a
+        # speech-to-text that commits finals mid-turn) leaves it running, and handle_user_turn_stopped clears it when
+        # the turn ends. Before, every transcript cleared it, so the speech-to-text's own early start on the same
+        # words was not held back (a later reply, or an extra LLM call).
 
     def _report_of(self, final: str, final_at: float) -> tuple[str, int | None]:
         """What happened to Bell's guess in the turn: "kept" with its head start when the reply started on it is the
@@ -709,6 +744,7 @@ class RabelBellUserTurnStopStrategy(EagerUserTurnStopStrategy):
 
     def _begin_turn(self):
         self._in_turn = True
+        self._turn_outlived_pipecat = False
         self._heard = ""
         self._heard_at = {}
         self._guesses = []
@@ -1016,14 +1052,18 @@ class RabelBellUserTurnStopStrategy(EagerUserTurnStopStrategy):
         """Logs a refusal; returns the wait before the next attempt, or None to stay off for the call."""
         status = m.get("status")
         name = m.get("error") or ""
-        if status in _STOP_STATUSES:
+        # a status that is not an integer (a list, an object: a faulty API) is not a stop, never raises, and its kind
+        # is cut short, so a faulty API cannot add one logged line for each message
+        stop = isinstance(status, int) and not isinstance(status, bool) and status in _STOP_STATUSES
+        kind = f"refused_{str(status)[:8]}"
+        if stop:
             self._failure(
-                f"refused_{status}",
+                kind,
                 f"the Rabel API refused the conversation ({status} {name}); Bell is off for this call",
             )
             return None
         self._failure(
-            f"refused_{status}",
+            kind,
             f"the Rabel API refused the conversation ({status} {name}); going on without Bell and retrying",
         )
         retry_after = m.get("retry_after_s")

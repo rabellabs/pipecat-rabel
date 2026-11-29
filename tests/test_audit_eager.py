@@ -161,7 +161,12 @@ def p1_only_flux_eager_reply_heard(with_bell: Run) -> str | None:
     if len(passed) == 1:
         _, words, early = with_bell.runs[passed[0]]
         if early and _MATCH.matches(words, P1_EAGER):
-            return None
+            # (ENG-64) and the completions run, not only those heard: two (B on Bell's guess, Flux's E), none on the final
+            # words. Before, the check read only the gate, and a third completion run and held back would have passed
+            ran_on_final = [w for _, w, e in with_bell.runs if not e and _MATCH.matches(w, P1_FINAL)]
+            if len(with_bell.runs) == 2 and not ran_on_final:
+                return None
+            return f"(c) {len(with_bell.runs)} completions ran ({with_bell.describe()}), not B and Flux's E alone"
     return f"(c) the completions whose text passed the gate were {passed}, not only Flux's early reply"
 
 
