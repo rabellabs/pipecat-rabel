@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.1 - 2026-11-29
+
+- A turn Pipecat ends without a final transcript (its stop timeout, an interruption) is ended for Bell when the next
+  turn starts, on the last words heard. Before, the next turn's words ran on into it, and the two were learned and
+  reported as one turn. A final that comes just after Pipecat's stop still ends its own turn, as before.
+- The speech-to-text's own start of speech (`UserStartedSpeakingFrame`, `ProposedUserStartedSpeakingFrame`) mid-turn
+  takes Bell's reply as the VAD's does: Pipecat resumes the turn on all three and voids the reply under way. Before,
+  only the VAD's did, and the strategy held back the speech-to-text's early end of turn as if Bell's reply still ran.
+- A final that does not end Pipecat's turn (a speech-to-text that commits finals mid-turn) leaves Bell's early reply in
+  place; the turn's end clears it. Before, every final cleared it, so the speech-to-text's own early start on the same
+  words was started too.
+- A refusal from the API whose `status` is not a number no longer raises (Bell stayed off for the call); it is retried
+  like any other refusal. `min_chance` that is NaN, an infinity or too large for a float raises `ValueError`. Before,
+  NaN passed the range check and the API sent guesses under its floor.
+
 ## 0.4.0 - 2026-11-28
 
 - The new Bell. The hello says `"v": 3` and carries `min_chance` only when you set it. Its default is now None, the
